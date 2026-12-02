@@ -109,24 +109,80 @@ const Q=[
 [5,'長い報告書を生成AIに要約させるときのプロンプトとして、最も適切なものはどれか。',['「経営会議向けに、結論・根拠・課題をそれぞれ3行以内でまとめて。数値は原文のまま使って」','「要約して」','「短くして。あとは任せる」','「すごく良い感じの要約をお願いします」'],'誰に向けて、どの観点で、どの長さで、という条件を示すと、使える要約になりやすい。']
 ];
 const K='gaip-v1';
-/* 保存データは改ざん・破損しうるので、形が正しい記録だけを読み込む */
-function load(){
+/* 記録の形: S={h:{問題番号:[解答回数,正解回数,直近不正解(0/1),最終解答時刻(秒)]}, e:最後に記録を消去した時刻(ミリ秒)}
+   保存データ（端末内・同期先とも）は改ざん・破損しうるので、形が正しいものだけを受け入れる */
+function clean(r){
  const h={};
- try{
-  const r=JSON.parse(localStorage.getItem(K));
-  const src=r&&typeof r.h==='object'&&r.h!==null&&!Array.isArray(r.h)?r.h:{};
-  for(const key of Object.keys(src)){
-   const i=Number(key),v=src[key];
-   if(!Number.isInteger(i)||i<0||i>=Q.length||!Array.isArray(v)||v.length!==3)continue;
-   if(!v.every(x=>Number.isSafeInteger(x)&&x>=0))continue;
-   h[i]=[v[0],Math.min(v[1],v[0]),v[2]?1:0];
-  }
- }catch(e){}
- return{h};
+ const src=r&&typeof r.h==='object'&&r.h!==null&&!Array.isArray(r.h)?r.h:{};
+ for(const key of Object.keys(src)){
+  const i=Number(key),v=src[key];
+  if(!Number.isInteger(i)||i<0||i>=Q.length||!Array.isArray(v)||(v.length!==3&&v.length!==4))continue;
+  if(!v.every(x=>Number.isSafeInteger(x)&&x>=0))continue;
+  h[i]=[v[0],Math.min(v[1],v[0]),v[2]?1:0,v[3]||0];
+ }
+ const e=r&&Number.isSafeInteger(r.e)&&r.e>0?r.e:0;
+ return{h,e};
 }
+function load(){try{return clean(JSON.parse(localStorage.getItem(K)))}catch(err){return{h:{},e:0}}}
 let S=load();
-const save=()=>{try{localStorage.setItem(K,JSON.stringify(S))}catch(e){}};
+const save=()=>{try{localStorage.setItem(K,JSON.stringify(S))}catch(err){}pushSoon()};
 const app=document.getElementById('app');
+let view='home';
+
+/* ---- 端末間の同期 ----
+   claude.ai の公開ページとして開いたときだけ、db 機能でアカウントごとの非公開領域 data/users/<id>/progress に保存する。
+   単体の index.html や未ログインでは window.claude が無い/使えないので、この端末だけに保存する。
+   統合規則: 記録消去の時刻(e)が新しい側を丸ごと採用。同じなら問題ごとに解答回数が多い方、同数なら新しい方を採る。 */
+const SY={ref:null,state:'local',busy:false,dirty:false,timer:0,retry:0};
+const SYNC_TEXT={local:'この端末だけに記録しています',connecting:'同期先に接続しています…',on:'claude.ai アカウントで端末間同期中',saving:'同期先に保存しています…',slow:'同期先に接続できません。この端末には記録しています',error:'同期に失敗しました。この端末には記録しています',denied:'このアカウントでは同期できません。この端末だけに記録しています'};
+function setSync(st){SY.state=st;const el=document.getElementById('sync');if(el){el.textContent=SYNC_TEXT[st]||'';el.dataset.st=st}}
+function merge(a,b){
+ if(a.e!==b.e)return a.e>b.e?{h:{...a.h},e:a.e}:{h:{...b.h},e:b.e};
+ const h={...a.h};
+ for(const k of Object.keys(b.h)){const x=h[k],y=b.h[k];if(!x||y[0]>x[0]||(y[0]===x[0]&&y[3]>x[3]))h[k]=y}
+ return{h,e:a.e};
+}
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function pushSoon(){if(!SY.ref)return;SY.dirty=true;clearTimeout(SY.timer);SY.timer=setTimeout(flush,1200)}
+async function flush(){
+ if(!SY.ref||SY.busy||!SY.dirty)return;
+ SY.busy=true;SY.dirty=false;setSync('saving');
+ try{await SY.ref.set({v:1,h:S.h,e:S.e});SY.retry=0;setSync('on')}
+ catch(err){
+  const code=err&&err.code;
+  if(code==='unavailable'&&SY.retry<1){SY.retry++;SY.dirty=true;setTimeout(flush,1500+Math.random()*1500)}
+  else if(code==='invalid_argument'||code==='not_granted'||code==='revoked'||code==='capability_disabled'||code==='capability_removed'){SY.ref=null;setSync('denied')}
+  else setSync('error');
+ }finally{SY.busy=false;if(SY.dirty&&SY.ref)flush()}
+}
+async function initSync(){
+ const C=window.claude;
+ if(!C||typeof C.use!=='function')return;
+ setSync('connecting');
+ try{
+  const [db,user]=await Promise.all([C.use('db'),C.use('user')]);
+  const uid=user?await user.id():null;
+  if(!db||!uid){setSync('local');return}
+  const ref=db.doc('data/users/'+uid+'/progress');
+  const slow=setTimeout(()=>{if(SY.state==='connecting')setSync('slow')},10000);
+  const snap=await ref.get();
+  clearTimeout(slow);
+  const remote=snap.exists?clean(snap.data()):{h:{},e:0};
+  const merged=merge(S,remote);
+  S=merged;try{localStorage.setItem(K,JSON.stringify(S))}catch(err){}
+  SY.ref=ref;setSync('on');
+  if(!snap.exists||!same({h:merged.h,e:merged.e},{h:remote.h,e:remote.e}))pushSoon();
+  if(view==='home')home();
+  /* 他の端末での解答を受け取る（ここからは書き込まない） */
+  ref.onSnapshot(s=>{
+   if(!s.exists||s.metadata.hasPendingWrites)return;
+   const m=merge(S,clean(s.data()));
+   if(same(m,S))return;
+   S=m;try{localStorage.setItem(K,JSON.stringify(S))}catch(err){}
+   if(view==='home')home();
+  },()=>{SY.ref=null;setSync('error')});
+ }catch(err){setSync('error')}
+}
 /* CSPでインラインstyle属性を禁じているため、幅はCSSOM経由で設定する */
 const paint=()=>app.querySelectorAll('[data-w]').forEach(e=>{const w=Math.max(0,Math.min(100,Number(e.dataset.w)||0));e.style.width=w+'%'});
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -137,12 +193,12 @@ const KEYS=['A','B','C','D'];
 const EXAM_START=new Date(2027,1,1);
 let sess=null,timer=null;
 
-function record(id,ok){const h=S.h[id]||[0,0,0];h[0]++;if(ok)h[1]++;h[2]=ok?0:1;S.h[id]=h}
+function record(id,ok){const o=S.h[id]||[0,0,0,0];const h=[o[0]+1,o[1]+(ok?1:0),ok?0:1,Math.floor(Date.now()/1000)];S.h[id]=h}
 function stat(n){const list=n?byCh(n):ids;let seen=0,okNow=0,tries=0,hits=0;list.forEach(i=>{const h=S.h[i];if(h){seen++;tries+=h[0];hits+=h[1];if(!h[2])okNow++}});return{total:list.length,seen,okNow,tries,hits}}
 const weak=()=>ids.filter(i=>S.h[i]&&S.h[i][2]===1);
 
 function home(){
- stopTimer();sess=null;
+ stopTimer();sess=null;view='home';
  const all=stat();
  const days=Math.ceil((EXAM_START-new Date())/864e5);
  const acc=all.tries?Math.round(all.hits/all.tries*100)+'%':'—';
@@ -155,6 +211,7 @@ function home(){
     <h1>生成AIパスポート<br>対策帳</h1>
    </div>
    <p class="sub">2027年2月試験から適用される新シラバスの5章に沿ったオリジナル問題、全${Q.length}問。章をクリアするたびに査証欄へスタンプが押されます。</p>
+   <p class="syncline" id="sync" data-st="${SY.state}">${esc(SYNC_TEXT[SY.state])}</p>
   </div>
   <div class="figs">
    <div><b>${days>0?days+'日':'受験期間中'}</b><span>受験期間の開始まで</span></div>
@@ -184,7 +241,12 @@ function home(){
  <footer class="band foot"><div class="wrap">
   <p>問題はこのアプリのために作ったオリジナル問題で、過去問ではありません。章立ては2027年2月試験から適用の新シラバスに合わせていますが、公式シラバスの全項目を網羅してはいません。</p>
   <p>試験の形式（60問・60分、四肢択一、オンライン受験）と日程（受験期間 2027年2月1日〜28日、申込は1月31日まで）は解説記事等の記載によるものです。受験前に必ず<a href="https://guga.or.jp/" rel="noopener noreferrer">GUGA（生成AI活用普及協会）の公式サイト</a>で最新情報を確認してください。本アプリは非公式です。</p>
-  <p>学習記録はこのブラウザ内にのみ保存されます。 <button class="btn sub2 small" id="reset">記録を消去</button></p>
+  <p>claude.ai で開くと、学習記録はあなたの claude.ai アカウントの非公開領域に保存され、同じアカウントでログインした別の端末と同期されます（他の人には見えません）。それ以外の開き方では、このブラウザの中だけに保存されます。 <button class="btn sub2 small" id="reset">記録を消去</button></p>
+  <details><summary>ホーム画面に置くには</summary>
+   <p>iPhone・iPad：Safari でこのページを開き、共有ボタン →「ホーム画面に追加」。</p>
+   <p>Android：Chrome でこのページを開き、右上の︙ →「ホーム画面に追加」。</p>
+   <p>どちらも、そのブラウザで claude.ai にログインしておくと同期が働きます。</p>
+  </details>
  </div></footer>`;
  app.querySelectorAll('.stamp').forEach(b=>b.onclick=()=>start('ch',shuffle(byCh(+b.dataset.ch)),'第'+b.dataset.ch+'章'));
  app.querySelectorAll('.mode').forEach(b=>b.onclick=()=>{const m=b.dataset.m;
@@ -194,7 +256,7 @@ function home(){
   if(m==='exam')start('exam',shuffle(CH.flatMap(c=>shuffle(byCh(c.n)).slice(0,12))),'模擬試験');
  });
  const r=document.getElementById('reset');let armed=false;
- r.onclick=()=>{if(!armed){armed=true;r.textContent='もう一度押すと消去します';return}S={h:{}};save();home()};
+ r.onclick=()=>{if(!armed){armed=true;r.textContent='もう一度押すと消去します';return}S={h:{},e:Date.now()};save();home()};
  paint();window.scrollTo(0,0);
 }
 
@@ -209,6 +271,7 @@ function stopTimer(){if(timer){clearInterval(timer);timer=null}}
 const fmt=ms=>{const s=Math.max(0,Math.ceil(ms/1000));return `残り ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`};
 
 function quiz(){
+ view='quiz';
  const s=sess,id=s.list[s.i],q=Q[id],c=CH[q[0]-1],ord=s.orders[s.i],pick=s.picks[s.i],shown=!s.exam&&s.done[s.i];
  const answered=s.picks.filter(p=>p!==null).length;
  app.innerHTML=`
@@ -250,7 +313,7 @@ function choose(o){
 function next(){const s=sess;if(s.i<s.list.length-1){s.i++;quiz()}else finish()}
 
 function finish(){
- const s=sess;stopTimer();
+ const s=sess;stopTimer();view='result';
  if(s.exam){s.list.forEach((id,k)=>{if(s.picks[k]!==null)record(id,s.picks[k]===0);else record(id,false)});save()}
  const n=s.list.length,ok=s.picks.filter(p=>p===0).length,pct=Math.round(ok/n*100);
  const rows=CH.map(c=>{const ks=s.list.map((id,k)=>k).filter(k=>Q[s.list[k]][0]===c.n);if(!ks.length)return '';const o=ks.filter(k=>s.picks[k]===0).length;return `<div class="row"><span>第${c.n}章 ${esc(c.t)}</span><span class="meter"><i data-w="${o/ks.length*100}"></i></span><b>${o}/${ks.length}</b></div>`}).join('');
@@ -281,4 +344,5 @@ document.addEventListener('keydown',e=>{
 });
 
 home();
+initSync();
 }

@@ -98,6 +98,12 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 .rev p{margin:4px 0;font-size:15px}
 .rev .y{color:var(--ng)}
 .rev .a{color:var(--ok);font-weight:700}
+.syncline{margin:10px 0 0;font-size:14px;color:#f6dfe2;display:flex;align-items:center;gap:8px}
+.syncline::before{content:"";width:9px;height:9px;border-radius:50%;background:#c9a9ae;flex:none}
+.syncline[data-st=on]::before{background:#7be0b0}
+.syncline[data-st=saving]::before,.syncline[data-st=connecting]::before{background:var(--gold)}
+.syncline[data-st=error]::before,.syncline[data-st=slow]::before,.syncline[data-st=denied]::before{background:#ff9da2}
+.foot summary{cursor:pointer;font-weight:700;color:var(--ink);padding-block:6px}
 .c1{--c:var(--s1)}
 .c2{--c:var(--s2)}
 .c3{--c:var(--s3)}
