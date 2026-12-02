@@ -2,7 +2,7 @@
 
 生成AIパスポート試験（GUGA主催）の学習用クイズアプリです。スマホのホーム画面にアプリとしてインストールして使います（オフラインでも動作）。ビルド不要です。
 
-**公開場所:** このリポジトリは非公開のため、公開版は `babachan1004-a11y/gta6-guide` の `ai-passport/` フォルダに置いています（https://babachan1004-a11y.github.io/gta6-guide/ai-passport/ ）。ここを正本とし、変更したら `index.html`・`app.js`・`app.css`・`manifest.webmanifest`・`sw.js`・`icons/` をそのフォルダへ写します（`artifact.html` と README は写さない）。
+**公開場所:** https://babachan1004-a11y.github.io/-AI-/ （このリポジトリの既定ブランチを GitHub Pages で公開）。以前は `gta6-guide/ai-passport/` に仮置きしていたが、GTA6 のアプリ範囲（`/gta6-guide/` 以下）に入ってしまい、インストールすると GTA6 のアイコンになったため移転した。旧住所には移転先への案内だけを残している。
 
 - 2027年2月試験から適用される新シラバスの5章に沿ったオリジナル問題 99問（過去問ではありません）
 - 章別演習・ランダム10問・弱点復習・模擬試験（60問・60分）
