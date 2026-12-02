@@ -130,12 +130,29 @@ const app=document.getElementById('app');
 let view='home';
 
 /* ---- 端末間の同期 ----
-   claude.ai の公開ページとして開いたときだけ、db 機能でアカウントごとの非公開領域 data/users/<id>/progress に保存する。
-   単体の index.html や未ログインでは window.claude が無い/使えないので、この端末だけに保存する。
-   統合規則: 記録消去の時刻(e)が新しい側を丸ごと採用。同じなら問題ごとに解答回数が多い方、同数なら新しい方を採る。 */
-const SY={ref:null,state:'local',busy:false,dirty:false,timer:0,retry:0};
-const SYNC_TEXT={local:'この端末だけに記録しています',connecting:'同期先に接続しています…',on:'claude.ai アカウントで端末間同期中',saving:'同期先に保存しています…',slow:'同期先に接続できません。この端末には記録しています',error:'同期に失敗しました。この端末には記録しています',denied:'このアカウントでは同期できません。この端末だけに記録しています'};
-function setSync(st){SY.state=st;const el=document.getElementById('sync');if(el){el.textContent=SYNC_TEXT[st]||'';el.dataset.st=st}}
+   2つの経路がある。どちらでも統合規則は同じ: 記録消去の時刻(e)が新しい側を丸ごと採用。
+   同じなら問題ごとに解答回数が多い方、同数なら新しい方を採る。
+   1) GitHub Pages 版: 「同期リンク」（…/#sync=<URLのbase64url>）を一度開いた端末は、
+      あなたの Google ドライブにある Apps Script 経由でスプレッドシートに記録を保存する（GTA6攻略ノートと同じ方式）。
+      同期先 URL には合言葉が入るので、リポジトリには置かず、この端末の localStorage にだけ覚える。
+   2) claude.ai の公開ページ版: db 機能でアカウントごとの非公開領域 data/users/<id>/progress に保存する。 */
+const LS_SYNC='gaip-sync';
+const SYNC_RE=/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec\?k=[\w-]+$/;
+let gasUrl='';
+try{gasUrl=localStorage.getItem(LS_SYNC)||''}catch(err){}
+if(!SYNC_RE.test(gasUrl))gasUrl='';
+(function readSyncLink(){
+ const m=location.hash.match(/^#sync=([A-Za-z0-9_-]+)$/);
+ if(!m)return;
+ try{const u=atob(m[1].replace(/-/g,'+').replace(/_/g,'/'));if(SYNC_RE.test(u)){gasUrl=u;try{localStorage.setItem(LS_SYNC,u)}catch(err){}}}catch(err){}
+ history.replaceState(null,'',location.pathname+location.search);
+})();
+const SY={mode:null,ref:null,state:'local',busy:false,dirty:false,timer:0,retry:0};
+function syncText(st){
+ const on=SY.mode==='gas'?'Google ドライブ経由で端末間同期中':'claude.ai アカウントで端末間同期中';
+ return {local:'この端末だけに記録しています',connecting:'同期先に接続しています…',on,saving:'同期先に保存しています…',slow:'同期先に接続できません。この端末には記録しています',error:'同期できませんでした。この端末には記録しています（次の操作で再送します）',denied:'同期先に入れません（同期リンクを確認してください）。この端末だけに記録しています'}[st]||'';
+}
+function setSync(st){SY.state=st;const el=document.getElementById('sync');if(el){el.textContent=syncText(st);el.dataset.st=st}}
 function merge(a,b){
  if(a.e!==b.e)return a.e>b.e?{h:{...a.h},e:a.e}:{h:{...b.h},e:b.e};
  const h={...a.h};
@@ -143,21 +160,48 @@ function merge(a,b){
  return{h,e:a.e};
 }
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-function pushSoon(){if(!SY.ref)return;SY.dirty=true;clearTimeout(SY.timer);SY.timer=setTimeout(flush,1200)}
-async function flush(){
- if(!SY.ref||SY.busy||!SY.dirty)return;
- SY.busy=true;SY.dirty=false;setSync('saving');
- try{await SY.ref.set({v:1,h:S.h,e:S.e});SY.retry=0;setSync('on')}
- catch(err){
-  const code=err&&err.code;
-  if(code==='unavailable'&&SY.retry<1){SY.retry++;SY.dirty=true;setTimeout(flush,1500+Math.random()*1500)}
-  else if(code==='invalid_argument'||code==='not_granted'||code==='revoked'||code==='capability_disabled'||code==='capability_removed'){SY.ref=null;setSync('denied')}
-  else setSync('error');
- }finally{SY.busy=false;if(SY.dirty&&SY.ref)flush()}
+const keepLocal=()=>{try{localStorage.setItem(K,JSON.stringify(S))}catch(err){}};
+/* 同期先の記録を取り込む。変わったときだけ画面を描き直す（解答中の画面は乱さない） */
+function adopt(remote){const m=merge(S,remote);if(same(m,S))return;S=m;keepLocal();if(view==='home')home()}
+function pushSoon(){if(!SY.mode)return;SY.dirty=true;clearTimeout(SY.timer);SY.timer=setTimeout(flush,1200)}
+async function gasCall(body){
+ const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),15000);
+ try{
+  const opt=body?{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(body),signal:ctl.signal}:{cache:'no-store',signal:ctl.signal};
+  const r=await fetch(gasUrl,opt);
+  const j=await r.json();
+  if(!j||typeof j!=='object')throw{code:'error'};
+  if(j.error)throw{code:j.error==='key'?'denied':'error'};
+  return clean(j);
+ }finally{clearTimeout(t)}
 }
-async function initSync(){
- const C=window.claude;
- if(!C||typeof C.use!=='function')return;
+async function flush(){
+ if(!SY.mode||SY.busy||!SY.dirty)return;
+ SY.busy=true;SY.dirty=false;setSync('saving');
+ try{
+  if(SY.mode==='db')await SY.ref.set({v:1,h:S.h,e:S.e});
+  else adopt(await gasCall({h:S.h,e:S.e}));
+  SY.retry=0;setSync('on');
+ }catch(err){
+  const code=err&&err.code;
+  if(SY.mode==='db'&&code==='unavailable'&&SY.retry<1){SY.retry++;SY.dirty=true;setTimeout(flush,1500+Math.random()*1500)}
+  else if(code==='denied'||code==='invalid_argument'||code==='not_granted'||code==='revoked'||code==='capability_disabled'||code==='capability_removed'){SY.mode=null;SY.ref=null;setSync('denied')}
+  else{SY.dirty=true;setSync('error')}
+ }finally{SY.busy=false;if(SY.dirty&&SY.mode&&SY.state!=='error')flush()}
+}
+async function gasPull(){
+ if(SY.mode!=='gas'||SY.busy)return;
+ if(SY.dirty){flush();return}
+ SY.busy=true;
+ try{
+  const remote=await gasCall(null);
+  adopt(remote);
+  if(!same(S,remote))SY.dirty=true;
+  setSync('on');
+ }catch(err){if(err&&err.code==='denied'){SY.mode=null;setSync('denied')}else setSync('error')}
+ finally{SY.busy=false;if(SY.dirty&&SY.mode)flush()}
+}
+async function initDb(C){
  setSync('connecting');
  try{
   const [db,user]=await Promise.all([C.use('db'),C.use('user')]);
@@ -168,20 +212,25 @@ async function initSync(){
   const snap=await ref.get();
   clearTimeout(slow);
   const remote=snap.exists?clean(snap.data()):{h:{},e:0};
-  const merged=merge(S,remote);
-  S=merged;try{localStorage.setItem(K,JSON.stringify(S))}catch(err){}
-  SY.ref=ref;setSync('on');
-  if(!snap.exists||!same({h:merged.h,e:merged.e},{h:remote.h,e:remote.e}))pushSoon();
-  if(view==='home')home();
+  adopt(remote);
+  SY.mode='db';SY.ref=ref;setSync('on');
+  if(!snap.exists||!same(S,remote))pushSoon();
   /* 他の端末での解答を受け取る（ここからは書き込まない） */
-  ref.onSnapshot(s=>{
-   if(!s.exists||s.metadata.hasPendingWrites)return;
-   const m=merge(S,clean(s.data()));
-   if(same(m,S))return;
-   S=m;try{localStorage.setItem(K,JSON.stringify(S))}catch(err){}
-   if(view==='home')home();
-  },()=>{SY.ref=null;setSync('error')});
+  ref.onSnapshot(s=>{if(s.exists&&!s.metadata.hasPendingWrites)adopt(clean(s.data()))},()=>{SY.mode=null;SY.ref=null;setSync('error')});
  }catch(err){setSync('error')}
+}
+function initSync(){
+ const C=window.claude;
+ if(C&&typeof C.use==='function'){initDb(C);return}
+ if(!gasUrl)return;
+ SY.mode='gas';setSync('connecting');gasPull();
+ /* アプリに戻ってきたとき・通信が戻ったときに他の端末の記録を取りに行く */
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)gasPull()});
+ window.addEventListener('online',()=>gasPull());
+}
+function stopSync(){
+ try{localStorage.removeItem(LS_SYNC)}catch(err){}
+ gasUrl='';SY.mode=null;SY.dirty=false;clearTimeout(SY.timer);setSync('local');
 }
 /* CSPでインラインstyle属性を禁じているため、幅はCSSOM経由で設定する */
 const paint=()=>app.querySelectorAll('[data-w]').forEach(e=>{const w=Math.max(0,Math.min(100,Number(e.dataset.w)||0));e.style.width=w+'%'});
@@ -211,7 +260,7 @@ function home(){
     <h1>生成AIパスポート<br>対策帳</h1>
    </div>
    <p class="sub">2027年2月試験から適用される新シラバスの5章に沿ったオリジナル問題、全${Q.length}問。章をクリアするたびに査証欄へスタンプが押されます。</p>
-   <p class="syncline" id="sync" data-st="${SY.state}">${esc(SYNC_TEXT[SY.state])}</p>
+   <p class="syncline" id="sync" data-st="${SY.state}">${esc(syncText(SY.state))}</p>
   </div>
   <div class="figs">
    <div><b>${days>0?days+'日':'受験期間中'}</b><span>受験期間の開始まで</span></div>
@@ -241,11 +290,11 @@ function home(){
  <footer class="band foot"><div class="wrap">
   <p>問題はこのアプリのために作ったオリジナル問題で、過去問ではありません。章立ては2027年2月試験から適用の新シラバスに合わせていますが、公式シラバスの全項目を網羅してはいません。</p>
   <p>試験の形式（60問・60分、四肢択一、オンライン受験）と日程（受験期間 2027年2月1日〜28日、申込は1月31日まで）は解説記事等の記載によるものです。受験前に必ず<a href="https://guga.or.jp/" rel="noopener noreferrer">GUGA（生成AI活用普及協会）の公式サイト</a>で最新情報を確認してください。本アプリは非公式です。</p>
-  <p>claude.ai で開くと、学習記録はあなたの claude.ai アカウントの非公開領域に保存され、同じアカウントでログインした別の端末と同期されます（他の人には見えません）。それ以外の開き方では、このブラウザの中だけに保存されます。 <button class="btn sub2 small" id="reset">記録を消去</button></p>
+  <p>${SY.mode==='db'?'学習記録はあなたの claude.ai アカウントの非公開領域に保存され、同じアカウントの別の端末と同期されます。':SY.mode==='gas'?'学習記録はあなたの Google ドライブのスプレッドシート「生成AIパスポート対策帳 同期データ」にも保存され、同期リンクを開いた別の端末と自動で合わせます。':'学習記録はこの端末の中だけに保存されています。同期するには、別に送られた同期リンクをこの端末で一度開いてください。'}</p>
+  <p class="acts"><button class="btn sub2 small" id="reset">記録を消去</button>${SY.mode==='gas'?' <button class="btn sub2 small" id="syncoff">この端末の同期をやめる</button>':''}</p>
   <details><summary>ホーム画面に置くには</summary>
+   <p>Android：Chrome でこのページを開き、右上の︙ →「アプリをインストール」または「ホーム画面に追加」。</p>
    <p>iPhone・iPad：Safari でこのページを開き、共有ボタン →「ホーム画面に追加」。</p>
-   <p>Android：Chrome でこのページを開き、右上の︙ →「ホーム画面に追加」。</p>
-   <p>どちらも、そのブラウザで claude.ai にログインしておくと同期が働きます。</p>
   </details>
  </div></footer>`;
  app.querySelectorAll('.stamp').forEach(b=>b.onclick=()=>start('ch',shuffle(byCh(+b.dataset.ch)),'第'+b.dataset.ch+'章'));
@@ -257,6 +306,8 @@ function home(){
  });
  const r=document.getElementById('reset');let armed=false;
  r.onclick=()=>{if(!armed){armed=true;r.textContent='もう一度押すと消去します';return}S={h:{},e:Date.now()};save();home()};
+ const so=document.getElementById('syncoff');let soArmed=false;
+ if(so)so.onclick=()=>{if(!soArmed){soArmed=true;so.textContent='もう一度押すと同期をやめます';return}stopSync();home()};
  paint();window.scrollTo(0,0);
 }
 
@@ -345,4 +396,5 @@ document.addEventListener('keydown',e=>{
 
 home();
 initSync();
+if('serviceWorker' in navigator&&location.protocol==='https:'&&!window.claude)navigator.serviceWorker.register('sw.js').catch(()=>{});
 }
