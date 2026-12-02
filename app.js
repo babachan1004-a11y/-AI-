@@ -121,9 +121,10 @@ function clean(r){
   h[i]=[v[0],Math.min(v[1],v[0]),v[2]?1:0,v[3]||0];
  }
  const e=r&&Number.isSafeInteger(r.e)&&r.e>0?r.e:0;
- return{h,e};
+ const g=r&&Number.isInteger(r.g)&&r.g>0&&r.g<90?r.g:0;
+ return{h,e,g};
 }
-function load(){try{return clean(JSON.parse(localStorage.getItem(K)))}catch(err){return{h:{},e:0}}}
+function load(){try{return clean(JSON.parse(localStorage.getItem(K)))}catch(err){return{h:{},e:0,g:0}}}
 let S=load();
 const save=()=>{try{localStorage.setItem(K,JSON.stringify(S))}catch(err){}pushSoon()};
 const app=document.getElementById('app');
@@ -144,20 +145,60 @@ if(!SYNC_RE.test(gasUrl))gasUrl='';
 (function readSyncLink(){
  const m=location.hash.match(/^#sync=([A-Za-z0-9_-]+)$/);
  if(!m)return;
- try{const u=atob(m[1].replace(/-/g,'+').replace(/_/g,'/'));if(SYNC_RE.test(u)){gasUrl=u;try{localStorage.setItem(LS_SYNC,u)}catch(err){}}}catch(err){}
+ try{const u=atob(m[1].replace(/-/g,'+').replace(/_/g,'/'));if(SYNC_RE.test(u)){gasUrl=u;try{localStorage.setItem(LS_SYNC,u);localStorage.removeItem(LS_OFF)}catch(err){}}}catch(err){}
  history.replaceState(null,'',location.pathname+location.search);
 })();
+/* 3) 専用の同期リンクがなく、同じ github.io 上の GTA6攻略ノートがこの端末で同期済みなら、その同期先に相乗りする。
+   GTA6 の同期先は「項目ID → {v:0|1, t:数値}」を項目ごとに t の大きい方で残すので、対策帳の記録をその形に変換して入れる。
+   項目名は固定（aip:<問題番号> と aip:<問題番号>c）。t = 消去世代×1e14 + 回数×1e10 + 最終解答時刻(秒)。
+   こうすると「新しい世代 → 回数が多い → 新しい」の順で残り、消去しても項目が増え続けない。 */
+const LS_GTA='gta6-sync',LS_OFF='gaip-sync-off';
+let gasFmt='native';
+(function useGta6(){
+ if(gasUrl)return;
+ let off=false,g='';
+ try{off=localStorage.getItem(LS_OFF)==='1';g=localStorage.getItem(LS_GTA)||''}catch(err){}
+ if(!off&&SYNC_RE.test(g)){gasUrl=g;gasFmt='gta6'}
+})();
+const T_GEN=1e14,T_CNT=1e10;
+function toMarks(s){
+ const m={},g=s.g||0;
+ if(s.e)m['aip:reset']={v:1,t:g*1e13+s.e};
+ for(const k of Object.keys(s.h)){
+  const [n,c,w,ts]=s.h[k];
+  m['aip:'+k]={v:w,t:g*T_GEN+Math.min(n,9999)*T_CNT+ts};
+  m['aip:'+k+'c']={v:0,t:g*T_GEN+Math.min(c,9999)*T_CNT+ts};
+ }
+ return m;
+}
+function fromMarks(m){
+ const h={};
+ if(!m||typeof m!=='object'||Array.isArray(m))return clean({h});
+ const r=m['aip:reset'];
+ const rt=r&&Number.isSafeInteger(r.t)&&r.t>0?r.t:0;
+ const g=Math.floor(rt/1e13),e=rt%1e13;
+ for(const key of Object.keys(m)){
+  const mm=key.match(/^aip:(\d{1,4})(c?)$/);if(!mm)continue;
+  const x=m[key];if(!x||!Number.isSafeInteger(x.t)||x.t<0)continue;
+  if(Math.floor(x.t/T_GEN)!==g)continue;
+  const rest=x.t%T_GEN,cnt=Math.floor(rest/T_CNT),ts=rest%T_CNT;
+  const cur=h[mm[1]]||[0,0,0,0];
+  if(mm[2])cur[1]=cnt;else{cur[0]=cnt;cur[2]=x.v?1:0;cur[3]=ts}
+  h[mm[1]]=cur;
+ }
+ return clean({h,e,g});
+}
 const SY={mode:null,ref:null,state:'local',busy:false,dirty:false,timer:0,retry:0};
 function syncText(st){
- const on=SY.mode==='gas'?'Google ドライブ経由で端末間同期中':'claude.ai アカウントで端末間同期中';
+ const on=SY.mode==='gas'?(gasFmt==='gta6'?'GTA6攻略ノートと同じ同期先で端末間同期中':'Google ドライブ経由で端末間同期中'):'claude.ai アカウントで端末間同期中';
  return {local:'この端末だけに記録しています',connecting:'同期先に接続しています…',on,saving:'同期先に保存しています…',slow:'同期先に接続できません。この端末には記録しています',error:'同期できませんでした。この端末には記録しています（次の操作で再送します）',denied:'同期先に入れません（同期リンクを確認してください）。この端末だけに記録しています'}[st]||'';
 }
 function setSync(st){SY.state=st;const el=document.getElementById('sync');if(el){el.textContent=syncText(st);el.dataset.st=st}}
 function merge(a,b){
- if(a.e!==b.e)return a.e>b.e?{h:{...a.h},e:a.e}:{h:{...b.h},e:b.e};
+ if(a.e!==b.e)return a.e>b.e?{h:{...a.h},e:a.e,g:a.g||0}:{h:{...b.h},e:b.e,g:b.g||0};
  const h={...a.h};
  for(const k of Object.keys(b.h)){const x=h[k],y=b.h[k];if(!x||y[0]>x[0]||(y[0]===x[0]&&y[3]>x[3]))h[k]=y}
- return{h,e:a.e};
+ return{h,e:a.e,g:Math.max(a.g||0,b.g||0)};
 }
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const keepLocal=()=>{try{localStorage.setItem(K,JSON.stringify(S))}catch(err){}};
@@ -167,12 +208,13 @@ function pushSoon(){if(!SY.mode)return;SY.dirty=true;clearTimeout(SY.timer);SY.t
 async function gasCall(body){
  const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),15000);
  try{
-  const opt=body?{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(body),signal:ctl.signal}:{cache:'no-store',signal:ctl.signal};
+  const payload=gasFmt==='gta6'?{marks:toMarks(body||S)}:body;
+  const opt=body?{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload),signal:ctl.signal}:{cache:'no-store',signal:ctl.signal};
   const r=await fetch(gasUrl,opt);
   const j=await r.json();
   if(!j||typeof j!=='object')throw{code:'error'};
   if(j.error)throw{code:j.error==='key'?'denied':'error'};
-  return clean(j);
+  return gasFmt==='gta6'?fromMarks(j.marks):clean(j);
  }finally{clearTimeout(t)}
 }
 async function flush(){
@@ -180,7 +222,7 @@ async function flush(){
  SY.busy=true;SY.dirty=false;setSync('saving');
  try{
   if(SY.mode==='db')await SY.ref.set({v:1,h:S.h,e:S.e});
-  else adopt(await gasCall({h:S.h,e:S.e}));
+  else adopt(await gasCall({h:S.h,e:S.e,g:S.g||0}));
   SY.retry=0;setSync('on');
  }catch(err){
   const code=err&&err.code;
@@ -196,7 +238,7 @@ async function gasPull(){
  try{
   const remote=await gasCall(null);
   adopt(remote);
-  if(!same(S,remote))SY.dirty=true;
+  if(!same({h:S.h,e:S.e},{h:remote.h,e:remote.e}))SY.dirty=true;
   setSync('on');
  }catch(err){if(err&&err.code==='denied'){SY.mode=null;setSync('denied')}else setSync('error')}
  finally{SY.busy=false;if(SY.dirty&&SY.mode)flush()}
@@ -229,7 +271,7 @@ function initSync(){
  window.addEventListener('online',()=>gasPull());
 }
 function stopSync(){
- try{localStorage.removeItem(LS_SYNC)}catch(err){}
+ try{if(gasFmt==='gta6')localStorage.setItem(LS_OFF,'1');else localStorage.removeItem(LS_SYNC)}catch(err){}
  gasUrl='';SY.mode=null;SY.dirty=false;clearTimeout(SY.timer);setSync('local');
 }
 /* CSPでインラインstyle属性を禁じているため、幅はCSSOM経由で設定する */
@@ -290,7 +332,7 @@ function home(){
  <footer class="band foot"><div class="wrap">
   <p>問題はこのアプリのために作ったオリジナル問題で、過去問ではありません。章立ては2027年2月試験から適用の新シラバスに合わせていますが、公式シラバスの全項目を網羅してはいません。</p>
   <p>試験の形式（60問・60分、四肢択一、オンライン受験）と日程（受験期間 2027年2月1日〜28日、申込は1月31日まで）は解説記事等の記載によるものです。受験前に必ず<a href="https://guga.or.jp/" rel="noopener noreferrer">GUGA（生成AI活用普及協会）の公式サイト</a>で最新情報を確認してください。本アプリは非公式です。</p>
-  <p>${SY.mode==='db'?'学習記録はあなたの claude.ai アカウントの非公開領域に保存され、同じアカウントの別の端末と同期されます。':SY.mode==='gas'?'学習記録はあなたの Google ドライブのスプレッドシート「生成AIパスポート対策帳 同期データ」にも保存され、同期リンクを開いた別の端末と自動で合わせます。':'学習記録はこの端末の中だけに保存されています。同期するには、別に送られた同期リンクをこの端末で一度開いてください。'}</p>
+  <p>${SY.mode==='db'?'学習記録はあなたの claude.ai アカウントの非公開領域に保存され、同じアカウントの別の端末と同期されます。':SY.mode==='gas'?(gasFmt==='gta6'?'学習記録は、GTA6攻略ノートと同じ同期先（あなたの Google ドライブのスプレッドシート）にも保存され、GTA6の同期を設定した別の端末と自動で合わせます。':'学習記録はあなたの Google ドライブのスプレッドシート「生成AIパスポート対策帳 同期データ」にも保存され、同期リンクを開いた別の端末と自動で合わせます。'):'学習記録はこの端末の中だけに保存されています。この端末で GTA6攻略ノートの同期を設定すると、対策帳も自動で同期されます。'}</p>
   <p class="acts"><button class="btn sub2 small" id="reset">記録を消去</button>${SY.mode==='gas'?' <button class="btn sub2 small" id="syncoff">この端末の同期をやめる</button>':''}</p>
   <details><summary>ホーム画面に置くには</summary>
    <p>Android：Chrome でこのページを開き、右上の︙ →「アプリをインストール」または「ホーム画面に追加」。</p>
@@ -305,7 +347,7 @@ function home(){
   if(m==='exam')start('exam',shuffle(CH.flatMap(c=>shuffle(byCh(c.n)).slice(0,12))),'模擬試験');
  });
  const r=document.getElementById('reset');let armed=false;
- r.onclick=()=>{if(!armed){armed=true;r.textContent='もう一度押すと消去します';return}S={h:{},e:Date.now()};save();home()};
+ r.onclick=()=>{if(!armed){armed=true;r.textContent='もう一度押すと消去します';return}S={h:{},e:Date.now(),g:Math.min((S.g||0)+1,89)};save();home()};
  const so=document.getElementById('syncoff');let soArmed=false;
  if(so)so.onclick=()=>{if(!soArmed){soArmed=true;so.textContent='もう一度押すと同期をやめます';return}stopSync();home()};
  paint();window.scrollTo(0,0);
